@@ -1,21 +1,39 @@
 import asyncio
 import json
 import logging
-from playwright.async_api import async_playwright, Page, Response
+import urllib.request
+from playwright.async_api import async_playwright
 from scraper.models import AlgoliaHit
-from scraper.platforms.grailed.constants import ALGOLIA_HOST, GRAILED_SHOP_URL
-from scraper.config import MAX_SCROLLS_PER_SIZE, SIZES
+from scraper.platforms.grailed.constants import ALGOLIA_APP_ID
+from scraper.config import SIZES, MAX_ALGOLIA_PAGES
 
 logger = logging.getLogger(__name__)
 
+ALGOLIA_URL = f"https://{ALGOLIA_APP_ID}-dsn.algolia.net/1/indexes/Listing_production/query"
+
+OUTERWEAR_CATEGORIES = [
+    "category_path:outerwear.bombers",
+    "category_path:outerwear.cloaks_capes",
+    "category_path:outerwear.denim_jackets",
+    "category_path:outerwear.heavy_coats",
+    "category_path:outerwear.leather_jackets",
+    "category_path:outerwear.light_jackets",
+    "category_path:outerwear.parkas",
+    "category_path:outerwear.raincoats",
+    "category_path:outerwear.vests",
+]
+
+# Algolia caps at 1000 pages; actual limit set in config
+
 
 class GrailedBrowser:
-    """Uses Playwright to browse Grailed and intercept Algolia responses."""
+    """Uses Playwright to get Algolia API key, then queries Algolia directly."""
 
     def __init__(self):
         self._playwright = None
         self._browser = None
         self._context = None
+        self._algolia_key = None
         self._hits: dict[int, AlgoliaHit] = {}
 
     async def start(self):
@@ -25,6 +43,7 @@ class GrailedBrowser:
             viewport={"width": 1280, "height": 800},
             user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         )
+        await self._fetch_algolia_key()
 
     async def stop(self):
         if self._context:
@@ -34,74 +53,119 @@ class GrailedBrowser:
         if self._playwright:
             await self._playwright.stop()
 
-    def _handle_algolia_response(self, response: Response):
-        """Callback for intercepting Algolia search responses."""
-        if ALGOLIA_HOST in response.url and "/1/indexes" in response.url:
-            asyncio.ensure_future(self._parse_algolia_response(response))
+    async def _fetch_algolia_key(self):
+        """Navigate to Grailed to capture the Algolia search key."""
+        page = await self._context.new_page()
 
-    async def _parse_algolia_response(self, response: Response):
-        try:
-            data = await response.json()
-            results = data.get("results", [])
-            for result in results:
-                hits = result.get("hits", [])
-                for hit in hits:
-                    hit_id = hit.get("id")
-                    if hit_id is None:
-                        continue
-                    # Extract cover photo
-                    cover_url = None
-                    photos = hit.get("photos", [])
-                    if photos:
-                        cover_url = photos[0].get("url", "")
+        key_captured = asyncio.Event()
 
-                    algolia_hit = AlgoliaHit(
-                        id=hit_id,
-                        title=hit.get("title", ""),
-                        price=hit.get("price_i"),
-                        measurement_count=hit.get("measurement_count", 0),
-                        cover_photo_url=cover_url,
-                        designer=hit.get("designer_names", ""),
-                        size=hit.get("size", ""),
-                    )
-                    self._hits[hit_id] = algolia_hit
-        except Exception as e:
-            logger.debug(f"Failed to parse Algolia response: {e}")
+        async def on_response(resp):
+            if "/api/algolia/keys" in resp.url and resp.status == 200:
+                try:
+                    data = await resp.json()
+                    self._algolia_key = data.get("data", {}).get("search_key", "")
+                    if self._algolia_key:
+                        key_captured.set()
+                except Exception:
+                    pass
+
+        page.on("response", lambda r: asyncio.ensure_future(on_response(r)))
+        await page.goto("https://www.grailed.com/shop", wait_until="networkidle", timeout=20000)
+        await asyncio.sleep(2)
+
+        if not key_captured.is_set():
+            await asyncio.wait_for(key_captured.wait(), timeout=5)
+
+        await page.close()
+
+        if self._algolia_key:
+            logger.info("Algolia API key captured successfully")
+        else:
+            raise RuntimeError("Failed to capture Algolia API key from Grailed")
+
+    def _query_algolia(self, facet_filters: list, page: int = 0, hits_per_page: int = 40) -> dict:
+        """Make a direct Algolia API request."""
+        body = json.dumps({
+            "query": "",
+            "hitsPerPage": hits_per_page,
+            "page": page,
+            "facetFilters": facet_filters,
+            "numericFilters": ["price_i>=0", "measurement_count>=1"],
+        }).encode()
+
+        req = urllib.request.Request(ALGOLIA_URL, data=body, method="POST", headers={
+            "X-Algolia-Application-Id": ALGOLIA_APP_ID,
+            "X-Algolia-API-Key": self._algolia_key,
+            "Content-Type": "application/json",
+        })
+
+        resp = urllib.request.urlopen(req, timeout=15)
+        return json.loads(resp.read())
+
+    def _parse_algolia_hits(self, hits: list):
+        """Parse Algolia hit objects into AlgoliaHit models."""
+        for hit in hits:
+            hit_id = hit.get("id")
+            if hit_id is None:
+                continue
+
+            cover_url = None
+            cover_photo = hit.get("cover_photo")
+            if isinstance(cover_photo, dict):
+                cover_url = cover_photo.get("url") or cover_photo.get("image_url")
+
+            self._hits[hit_id] = AlgoliaHit(
+                id=hit_id,
+                title=hit.get("title", ""),
+                price=hit.get("price_i"),
+                measurement_count=hit.get("measurement_count", 0),
+                cover_photo_url=cover_url,
+                designer=hit.get("designer_names", ""),
+                size=hit.get("size", ""),
+            )
 
     async def discover_listings(self) -> list[AlgoliaHit]:
-        """Scroll through Grailed shop pages and collect listing IDs from Algolia."""
+        """Query Algolia directly for outerwear listings in target sizes."""
         self._hits = {}
 
         for size in SIZES:
-            url = f"{GRAILED_SHOP_URL}?department=menswear&size={size}"
-            logger.info(f"Browsing {url}")
+            facet_filters = [
+                ["category:outerwear"],
+                ["department:menswear"],
+                [f"size:{size}"],
+            ]
 
-            page = await self._context.new_page()
-            page.on("response", self._handle_algolia_response)
+            logger.info(f"Querying Algolia for outerwear size {size}...")
 
-            await page.goto(url, wait_until="networkidle", timeout=30000)
-            await asyncio.sleep(2)
+            for page_num in range(MAX_ALGOLIA_PAGES):
+                try:
+                    data = self._query_algolia(facet_filters, page=page_num)
+                    hits = data.get("hits", [])
+                    nb_hits = data.get("nbHits", 0)
+                    nb_pages = data.get("nbPages", 0)
 
-            prev_count = 0
-            stale_scrolls = 0
-            for scroll_num in range(MAX_SCROLLS_PER_SIZE):
-                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                await asyncio.sleep(1.5)
-
-                current_count = len(self._hits)
-                if current_count == prev_count:
-                    stale_scrolls += 1
-                    if stale_scrolls >= 5:
-                        logger.info(f"No new listings after {stale_scrolls} scrolls, stopping at {current_count} total hits")
+                    if not hits:
                         break
-                else:
-                    stale_scrolls = 0
-                prev_count = current_count
 
-                if (scroll_num + 1) % 10 == 0:
-                    logger.info(f"  Scroll {scroll_num + 1}: {current_count} unique listings collected")
+                    self._parse_algolia_hits(hits)
 
-            await page.close()
+                    if page_num == 0:
+                        logger.info(f"  Size {size}: {nb_hits} total listings available ({nb_pages} pages)")
+
+                    if (page_num + 1) % 10 == 0:
+                        logger.info(f"  Page {page_num + 1}/{nb_pages}: {len(self._hits)} unique listings collected")
+
+                    if page_num + 1 >= nb_pages:
+                        break
+
+                    # Small delay between pages
+                    await asyncio.sleep(0.2)
+
+                except Exception as e:
+                    logger.warning(f"Algolia query failed on page {page_num}: {e}")
+                    await asyncio.sleep(2)
+                    continue
+
             logger.info(f"Size {size}: collected {len(self._hits)} unique listings total")
 
         # Sort: measurement_count > 0 first

@@ -33,10 +33,10 @@ def parse_listing(raw: dict) -> ListingDetail | None:
 
         for m in listing_data.get("measurements", []):
             type_id = m.get("measurement_type_id")
-            value_str = m.get("value")
-            if type_id in MEASUREMENT_TYPE_IDS and value_str:
+            value_raw = m.get("inches") or m.get("value")
+            if type_id in MEASUREMENT_TYPE_IDS and value_raw is not None:
                 try:
-                    value = float(value_str)
+                    value = float(value_raw)
                     type_name = MEASUREMENT_TYPE_IDS[type_id]
                     structured_measurements.append(Measurement(
                         measurement_type=type_name,
@@ -97,7 +97,7 @@ def parse_listing(raw: dict) -> ListingDetail | None:
             category=listing_data.get("category", ""),
             department=listing_data.get("department", ""),
             size=listing_data.get("size", ""),
-            price_cents=listing_data.get("price_i") or (listing_data.get("price", 0) * 100 if listing_data.get("price") else None),
+            price_cents=int(listing_data.get("price", 0) * 100) if listing_data.get("price") else None,
             condition=listing_data.get("condition", ""),
             color=listing_data.get("color", ""),
             seller_username=seller.get("username", "") if isinstance(seller, dict) else "",

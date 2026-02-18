@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from playwright.async_api import BrowserContext
 from scraper.base.rate_limiter import TokenBucketRateLimiter
@@ -9,7 +10,7 @@ logger = logging.getLogger(__name__)
 
 
 class ListingFetcher:
-    """Fetches individual listing details from Grailed's API using the browser context."""
+    """Fetches individual listing details from Grailed's API using Playwright's request API."""
 
     def __init__(self, context: BrowserContext):
         self._context = context
@@ -22,47 +23,29 @@ class ListingFetcher:
         for attempt in range(retries):
             await self._rate_limiter.acquire()
             try:
-                page = await self._context.new_page()
-                response = await page.goto(url, wait_until="load", timeout=15000)
-
-                if response is None:
-                    await page.close()
-                    continue
+                response = await self._context.request.get(url, timeout=15000)
 
                 if response.status == 429:
                     wait = (2 ** attempt) * 5
                     logger.warning(f"Rate limited on listing {listing_id}, waiting {wait}s")
-                    await page.close()
                     await asyncio.sleep(wait)
                     continue
 
                 if response.status == 404:
-                    logger.debug(f"Listing {listing_id} not found (404)")
-                    await page.close()
                     return None
 
                 if response.status != 200:
-                    logger.warning(f"Listing {listing_id} returned status {response.status}")
-                    await page.close()
+                    logger.debug(f"Listing {listing_id} returned status {response.status}")
                     continue
 
-                text = await page.inner_text("body")
-                await page.close()
-
-                import json
-                data = json.loads(text)
+                data = await response.json()
                 return data
 
             except Exception as e:
-                logger.warning(f"Error fetching listing {listing_id} (attempt {attempt + 1}): {e}")
-                try:
-                    await page.close()
-                except:
-                    pass
+                logger.debug(f"Error fetching listing {listing_id} (attempt {attempt + 1}): {e}")
                 if attempt < retries - 1:
                     await asyncio.sleep(2 ** attempt)
 
-        logger.error(f"Failed to fetch listing {listing_id} after {retries} retries")
         return None
 
     async def fetch_batch(self, listing_ids: list[int], on_progress=None) -> dict[int, dict]:
@@ -75,7 +58,7 @@ class ListingFetcher:
             if data:
                 results[lid] = data
 
-            if on_progress and (i + 1) % 25 == 0:
+            if on_progress and (i + 1) % 50 == 0:
                 on_progress(i + 1, total, len(results))
 
         return results
