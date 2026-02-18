@@ -1,0 +1,10 @@
+data/
+.env
+__pycache__/
+*.pyc
+node_modules/
+.next/
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
